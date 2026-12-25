@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import quality
 from seed_config import SeedError
 from inputs import MB
 
@@ -147,7 +148,7 @@ def artifacts(reply, body, video):
             )
 
 
-def save(reply, body, video, folder):
+def save(reply, body, video, folder, context=None):
     saved, failed = [], []
     for filename, url in artifacts(reply, body, video):
         try:
@@ -156,6 +157,19 @@ def save(reply, body, video, folder):
         except (OSError, ValueError, http.HTTPException, SeedError):
             failed.append(filename)
     report = dict(model=body["model"], directory=str(folder.resolve()), files=saved, missing=failed)
+    context = context or {}
+    if "plan" in context:
+        report["plan"] = context["plan"]
+    usage = reply.get("usage")
+    if isinstance(usage, dict):
+        report["usage"] = {
+            k: usage[k]
+            for k in ("duration_ms", "final_duration_ms")
+            if type(usage.get(k)) is int and usage[k] >= 0
+        }
+    report["quality"] = quality.generated(
+        folder, saved, context.get("expected"), context.get("duration"), context.get("local_srt")
+    )
     if body.get("dubbing_config", {}).get("custom_subtitle"):
         report["subtitle"] = "沿用输入 SRT"
     with (folder / "result.json").open("x", encoding="utf-8") as f:

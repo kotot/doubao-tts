@@ -2,6 +2,8 @@
 
 在仓库目录设置 `SA=scripts/seed_audio.py`，或使用安装后脚本的绝对路径。以下命令均为预演，实际生成时去掉 `--dry-run`。
 
+需要精调语气、镜头时间和角色分配时，先看 [导演脚本](direction.md)。只做本地提示词编排可以用 `direct`，无需密钥。
+
 ## 旁白与角色
 
 `--text` 和 `--text-file` 将原文放到独立的台词段落。用 `--style` 描述语言、音色、节奏和停顿。需要对白或时间标记时，改用 `--prompt` 写完整说明。保留角色出场顺序和参考音频顺序。命令行可能留存历史，私密文稿优先使用文件。
@@ -33,7 +35,7 @@ python3 "$SA" voiceover --video tos://your-bucket/demo.mp4 \
 
 ```bash
 python3 "$SA" dub --video tos://your-bucket/interview.mov --target en \
-  --enhance medium --with-video --subtitles srt --source-subtitles srt --out interview-en --dry-run
+  --glossary '方舟=Ark' --enhance medium --with-video --subtitles srt --source-subtitles srt --out interview-en --dry-run
 
 python3 "$SA" check-srt en.srt --duration 65.2
 python3 "$SA" dub --video interview.mov --target en --srt en.srt \
@@ -54,5 +56,7 @@ python3 "$SA" separate --audio interview.wav --prompt '将人声单独输出，�
 每条音轨独立编号，类型可为 `speaker`、`sfx`、`bgm` 或 `composite`。按实际轨道数量和时长核对用量。
 
 ## 交付前检查
+
+生成后先看 `result.json` 的 `quality`。独立 `review` 复核流程见 [质检与复听](quality.md)。
 
 有 ffprobe 时，本地输入会自动检查时长、视频尺寸、宽高比和帧率，翻配还检查是否有音轨。没有时自行核对媒体规格。检查输出可用 `ffprobe -v error -show_entries stream=codec_type,duration -of json 文件路径`。对照首尾和关键镜头试听，保留未覆盖的原始文件。

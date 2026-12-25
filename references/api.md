@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | synthesize | 一条 text，可选 reference_audio | audio_config |
 | voiceover | 一条 text、reference_video，可选 reference_audio | 可在 include 加 video_url |
-| dub | 仅 dubbing_video | dubbing_config.target_language，可选 custom_subtitle 和 dialogue_enhancement |
+| dub | 仅 dubbing_video | dubbing_config.target_language，可选 dialogue_enhancement、custom_subtitle 或 glossaries |
 | separate | 一条 text、一个 separate_audio | 无字幕、无语音调整 |
 
 ## 输入
@@ -24,3 +24,9 @@
 - 仅生成旁白时可用 `--speech-rate` 和 `--loudness-rate`（−50 到 100）、`--pitch-rate`（−12 到 12）。输出成片时不传语速，避免音画错位。
 - 音轨取自 `content.audios[]`，成片取自 `content.video_url`。`--subtitles` 或 `--source-subtitles` 可选 `srt`、`jsonl`、`both`。SRT 为句级，JSONL 在生成场景为字级、翻配场景为句级。
 - 产物地址有效期 24 小时，最多下载 100 次。脚本立即保存文件，下载不带 API 鉴权头，不跟随重定向。报告只含本地路径和结果状态，不保存签名链接。若下载失败，先核对已落盘文件和平台用量，重新生成可能再次计费。
+
+## 术语和用量
+
+自动翻译可重复传入 `--glossary '源词=译词'`，最多 20 对。每侧不超过 50 个字符且至多 5 个单词。两侧相同表示识别热词。不可与 `--srt` 同用。命令行仅在 `dub` 模式组装 `dubbing_config.glossaries`。
+
+`direct` 和 `review` 均在本地执行。生成请求不会上送本地的导演计划、质检字段和原稿副本，仅将编排后的提示词放进 text。报告从服务的 `usage` 中选取 `duration_ms` 和 `final_duration_ms`，缺失时不自行推算。

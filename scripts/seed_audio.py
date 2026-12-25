@@ -8,7 +8,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+import direction
 import inputs
+import quality
 import transport
 from seed_config import SeedError, resolve
 
@@ -21,6 +23,10 @@ def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
     sub.add_parser("doctor", help="离线检查鉴权配置")
+    direct = sub.add_parser("direct", help="仅在本地编排提示词，输出包括原文")
+    direction.options(direct, raw=False)
+    direct.add_argument("--for-video", action="store_true", help="加入镜头节奏提示")
+    quality.options(sub.add_parser("review", help="本地检查音轨、字幕和成片"))
     check = sub.add_parser("check-srt", help="离线检查 SRT")
     check.add_argument("file", type=Path)
     check.add_argument("--duration", type=float, help="视频秒数")
@@ -44,6 +50,9 @@ def cli():
             p.add_argument("--tos-prefix", help="显式授权将本地视频或字幕上传至此 TOS 路径")
             p.add_argument("--with-video", action="store_true", help="额外下载配音后的视频")
         if mode == "dub":
+            p.add_argument(
+                "--glossary", action="append", default=[], help="自动翻译的术语 源词=译词，可重复"
+            )
             p.add_argument("--target", choices=LANGUAGES, required=True)
             p.add_argument("--srt", help="目标语 SRT 地址或本地路径")
             p.add_argument("--source-subtitles", choices=["srt", "jsonl", "both"])
@@ -52,43 +61,10 @@ def cli():
             p.add_argument("--audio", required=True)
             p.add_argument("--prompt", default="请将人声和其余背景声分为两轨。")
         else:
-            g = p.add_mutually_exclusive_group(required=True)
-            g.add_argument("--text", help="直接朗读的原文")
-            g.add_argument("--text-file", type=Path, help="UTF-8 文稿")
-            g.add_argument("--prompt", help="完整的生成指令，含台词和角色")
-            p.add_argument("--style", help="朗读风格，配合 --text 或 --text-file")
-            p.add_argument(
-                "--reference", action="append", default=[], help="授权参考音频或音色 ID，可重复"
-            )
+            direction.options(p)
             for name in ("speech", "pitch", "loudness"):
                 p.add_argument("--" + name + "-rate", type=int)
     return parser
-
-
-def prompt(a):
-    if a.mode == "separate":
-        return a.prompt
-    if len(a.reference) > 6:
-        raise SeedError("最多提供 6 个音色参考")
-    if a.prompt is not None:
-        if a.style:
-            raise SeedError("使用 --prompt 时请将风格写在提示词内")
-        if len(a.reference) > 1 and any(
-            f"@音频{i}" not in a.prompt for i in range(1, len(a.reference) + 1)
-        ):
-            raise SeedError("多音色请在 --prompt 中按顺序引用每个 @音频编号")
-        return a.prompt
-    if len(a.reference) > 1:
-        raise SeedError("多音色需要用 --prompt 标注 @音频1、@音频2 等角色")
-    lines = a.text_file.read_text(encoding="utf-8-sig") if a.text_file else a.text
-    if not lines.strip():
-        raise SeedError("文稿为空")
-    direction = a.style or "自然清晰，节奏舒缓，像在给观众讲解。"
-    if a.mode == "voiceover":
-        direction += "配合镜头节奏与画面时长。"
-    if a.reference:
-        direction += "使用 @音频1 的音色。"
-    return f"只生成干净的人声旁白。{direction}\n请逐字朗读以下台词，不念说明，不增删或改写，不加背景声音。\n{lines}"
 
 
 def media(kind, role, url):
@@ -96,7 +72,9 @@ def media(kind, role, url):
     return {"type": field, field: {"url": url}, "role": role}
 
 
-def build(a):
+def build(a, context=None):
+    if context is None:
+        context = {}
     if not 1 <= a.timeout <= 86400:
         raise SeedError("超时秒数应在 1 至 86400 之间")
     if a.format == "ogg_opus" and a.sample_rate not in (None, 48000):
@@ -110,12 +88,17 @@ def build(a):
         audio_config=config,
         watermark=a.watermark,
     )
-    if a.mode != "dub":
-        text = prompt(a)
-        if not text.strip() or len(text) > 10000:
-            raise SeedError("包含表演说明的完整提示词应为 1 至 10000 字符，请按镜头分段")
-        items.append({"type": "text", "text": text})
+    if a.mode in ("voiceover", "dub"):
+        video, duration = inputs.stage(
+            a.video, a.tos_prefix, uploads, require_audio=a.mode == "dub"
+        )
+        context["duration"] = duration
     if a.mode in ("voiceover", "synthesize"):
+        text, copy, plan = direction.compose(a, a.mode == "voiceover", context.get("duration"))
+        context.update(expected=copy, plan=plan)
+        if a.duration is not None and not getattr(a, "with_video", False):
+            context["duration"] = a.duration
+        items.append({"type": "text", "text": direction.checked_prompt(text)})
         for field, lo, hi in (
             ("speech_rate", -50, 100),
             ("loudness_rate", -50, 100),
@@ -131,23 +114,27 @@ def build(a):
         for ref in a.reference:
             items.append(media("audio", "reference_audio", inputs.audio(ref)))
     if a.mode == "separate":
+        items.append({"type": "text", "text": direction.checked_prompt(a.prompt)})
         items.append(media("audio", "separate_audio", inputs.audio(a.audio, True)))
     if a.mode in ("voiceover", "dub"):
-        video, duration = inputs.stage(
-            a.video, a.tos_prefix, uploads, require_audio=a.mode == "dub"
-        )
         role = "dubbing_video" if a.mode == "dub" else "reference_video"
         items.append(media("video", role, video))
         if a.with_video:
             include.append("video_url")
         if a.mode == "dub":
             dub = {"target_language": a.target}
+            if a.glossary:
+                if a.srt is not None:
+                    raise SeedError("术语表限自动翻译使用，不能与 --srt 同用")
+                dub["glossaries"] = direction.glossary(a.glossary)
             if a.enhance:
                 dub["dialogue_enhancement"] = a.enhance
             if a.srt is not None:
                 if a.subtitles or a.source_subtitles:
                     raise SeedError("自定义字幕模式直接沿用输入 SRT，请移除字幕输出选项")
                 url, _ = inputs.stage(a.srt, a.tos_prefix, uploads, True, duration)
+                if not inputs.remote(a.srt, True):
+                    context["local_srt"] = Path(a.srt).expanduser()
                 dub["custom_subtitle"] = {"format": "srt", "url": url}
             body["dubbing_config"] = dub
     for arg, key in (("subtitles", "subtitles"), ("source_subtitles", "subtitles_source")):
@@ -160,6 +147,14 @@ def build(a):
 
 
 def run(a):
+    if a.mode == "direct":
+        text, _, plan = direction.compose(a, a.for_video)
+        return dict(prompt=direction.checked_prompt(text), plan=plan)
+    if a.mode == "review":
+        if a.duration is not None:
+            direction.seconds(a.duration)
+        copy = a.text_file.read_text(encoding="utf-8-sig") if a.text_file else None
+        return quality.review(a.audio, a.video, a.srt, copy, a.duration)
     if a.mode == "check-srt":
         if a.duration is not None and not 0 < a.duration <= 360:
             raise SeedError("请填写 0 至 360 秒的有效时长")
@@ -168,12 +163,15 @@ def run(a):
     info = dict(model=MODEL, mode=a.mode, configured=bool(route.secret), **route.describe())
     if a.mode == "doctor":
         return info
-    body, uploads = build(a)
+    context = {}
+    body, uploads = build(a, context)
     data = transport.encode(body)
     if a.dry_run:
         return dict(
             **info,
             dry_run=True,
+            plan=context.get("plan"),
+            glossary_count=len(getattr(a, "glossary", [])),
             uploads=len(uploads),
             roles=[x.get("role", "text") for x in body["content"]],
             watermark=a.watermark,
@@ -183,6 +181,8 @@ def run(a):
             target=getattr(a, "target", None),
             custom_srt=bool(getattr(a, "srt", None)),
         )
+    for warning in context.get("plan", {}).get("warnings", []):
+        print(warning, file=sys.stderr)
     route.headers()
     folder = a.out
     if folder:
@@ -196,7 +196,7 @@ def run(a):
             print(f"TOS 对象清单保存在 {folder}/uploads.txt，请按需清理。", file=sys.stderr)
             inputs.upload(uploads)
         reply = transport.generate(route, data, a.timeout)
-        return transport.save(reply, body, getattr(a, "video", ""), folder)
+        return transport.save(reply, body, getattr(a, "video", ""), folder, context)
     finally:
         try:
             folder.rmdir()
@@ -208,6 +208,8 @@ def main():
     try:
         report = run(cli().parse_args())
         print(json.dumps(report, ensure_ascii=False, indent=2))
+        if report.get("status") == "review":
+            return 2
         if report.get("missing"):
             print("部分产物缺失，请先核对已下载文件与用量，避免重复计费。", file=sys.stderr)
             return 1

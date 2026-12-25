@@ -1,4 +1,4 @@
 interface:
   display_name: "豆包 Seed Audio 1.5 视频配音"
-  short_description: "用豆包 Seed Audio 1.5 生成视频旁白、翻译配音、字幕和分轨"
-  default_prompt: "用 $doubao-seed-audio 按这段视频的画面节奏朗读我的文稿，导出配音视频、独立音轨和 SRT 字幕。"
+  short_description: "用豆包 Seed Audio 1.5 优化配音提示词、导演对白、生成旁白并核对字幕与成片"
+  default_prompt: "用 $doubao-seed-audio 逐字保留我的台词，按画面安排重音和停顿，生成配音视频、WAV 和 SRT，再检查时长和字幕并列出待复听位置。"

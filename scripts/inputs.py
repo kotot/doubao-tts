@@ -16,7 +16,7 @@ MB = 1024**2
 STAMP = r"(\d{2}):([0-5]\d):([0-5]\d),(\d{3})"
 
 
-def check_srt(path, duration=None):
+def read_srt(path, duration=None, custom=True):
     text = path.read_text(encoding="utf-8-sig").strip()
     last = 0
     for index, block in enumerate(re.split(r"\n[ \t]*\n+", text), 1):
@@ -34,12 +34,18 @@ def check_srt(path, duration=None):
         start, end = ms(*parts[:4]), ms(*parts[4:])
         if (
             start < last
-            or not 0 < end - start <= 15000
+            or start >= end
+            or (custom and end - start > 15000)
             or (duration is not None and end > round(duration * 1000))
         ):
             raise SeedError(f"SRT 第 {index} 条时间窗无效、重叠、超出视频或超过 15 秒")
         last = end
-    return {"cues": index, "end_ms": last}
+        yield start, end, "\n".join(rows[2:])
+
+
+def check_srt(path, duration=None):
+    rows = list(read_srt(path, duration))
+    return {"cues": len(rows), "end_ms": rows[-1][1]}
 
 
 def remote(value, tos=False):
