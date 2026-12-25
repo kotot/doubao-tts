@@ -1,158 +1,163 @@
-"""Seed TTS 3.0 transports. Share the selected route between HTTP and WebSocket."""
+"""One synchronous Ark request. Never forward API credentials to media hosts."""
 
-import base64
-import binascii
-import http.client
+import http.client as http
+import ipaddress
 import json
+import os
 import re
-import uuid
+import socket
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
 
-from tts_config import TTSError
-
-CLOSED = "TTS_STREAM_FINAL_REASON_CLOSED"
-FLUSHED = "TTS_STREAM_FINAL_REASON_FLUSHED"
-
-
-def server_error(event, status="stream"):
-    # Do not echo request text, headers, or raw provider messages.
-    error = event.get("error") if isinstance(event, dict) else None
-    info = []
-    if isinstance(error, dict):
-        for k in ("code", "type", "param", "request_id"):
-            v = str(error.get(k) or "")
-            if re.fullmatch(r"[A-Za-z0-9_.\[\]:-]{1,128}", v):
-                info.append(f"{k}={v}")
-    hint = {
-        401: "检查语音密钥或代理 Token 和鉴权方式",
-        403: "检查 TTS 3.0 及音色权限",
-        429: "达到并发或额度限制",
-    }.get(status, "检查音色、参数及服务状态")
-    return TTSError(f"{status} {hint} " + " ".join(info))
+from seed_config import SeedError
+from inputs import MB
 
 
-def decode(line):
-    try:
-        event = json.loads(line)
-    except (ValueError, UnicodeError):
-        raise TTSError("响应不是有效 JSON") from None
-    if not isinstance(event, dict) or not isinstance(event.get("event"), str):
-        raise TTSError("缺少 event 字段")
-    return event
+def encode(body):
+    data = json.dumps(body, ensure_ascii=False).encode()
+    if len(data) > 128 * MB:
+        raise SeedError("请求超过 128 MB，请将音频改为 URL")
+    return data
 
 
-def http_events(voice, body, headers, timeout, route):
-    connection = (
-        http.client.HTTPSConnection if route.scheme == "https" else http.client.HTTPConnection
-    )
-    conn = connection(route.authority, timeout=timeout)
+def generate(route, data, timeout):
+    cls = http.HTTPSConnection if route.scheme == "https" else http.HTTPConnection
+    conn = cls(route.authority, timeout=timeout)
     try:
         conn.request(
             "POST",
-            route.path(voice),
-            json.dumps(body, ensure_ascii=False).encode(),
-            {**headers, "Content-Type": "application/json"},
+            route.prefix,
+            body=data,
+            headers={"Content-Type": "application/json", **route.headers()},
         )
         response = conn.getresponse()
         if response.status != 200:
-            try:
-                event = json.loads(response.read(65536))
-            except ValueError:
-                event = {}
-            raise server_error(event, response.status)
-        for line in response:
-            if line.strip():
-                yield decode(line)
+            detail = {
+                400: "检查素材规格、参数与模型权限",
+                401: "检查密钥",
+                403: "检查网关或模型权限",
+                404: "检查接口路径及模型",
+                429: "检查配额及频率",
+            }.get(response.status, "请查看方舟或网关日志")
+            raise SeedError(f"生成失败 HTTP {response.status}，{detail}")
+        reply = json.loads(response.read(8 * MB))
+        if (
+            not isinstance(reply, dict)
+            or reply.get("error")
+            or not isinstance(reply.get("content"), dict)
+        ):
+            raise SeedError("响应缺少生成结果，请检查网关返回及用量")
+        return reply
     finally:
         conn.close()
 
 
-def ws_events(voice, body, headers, timeout, route):
-    try:
-        from websockets.exceptions import InvalidStatus
-        from websockets.sync.client import ClientConnection, connect
-    except (ImportError, TypeError):
-        raise TTSError("WebSocket 需要 Python 3.11+ 和 websockets 15–17，或改用 HTTP") from None
-
-    class FixedEndpoint(ClientConnection):
-        def handshake(self, *args, **kwargs):
+class PublicHTTPS(http.HTTPSConnection):
+    def connect(self):
+        # Resolve once and connect to that IP, keeping the hostname for TLS.
+        addresses = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+        for addr in addresses:
+            ip = ipaddress.ip_address(addr[4][0])
+            if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                raise SeedError("拒绝非公网下载地址")
+        for _, _, _, _, addr in addresses:
             try:
-                return super().handshake(*args, **kwargs)
-            except InvalidStatus as exc:
-                # Some versions follow redirects and only strip standard auth headers.
-                raise server_error({}, exc.response.status_code) from None
-
-    # The input is one prepared script. Feed it incrementally without flushing
-    # between fragments, so alignment stays on one timeline.
-    params = dict(body)
-    text = params.pop("text")
-    with connect(
-        route.websocket_url(voice),
-        create_connection=FixedEndpoint,
-        additional_headers=headers,
-        open_timeout=timeout,
-        close_timeout=5,
-        max_size=16 * 1024 * 1024,
-    ) as sock:
-        sock.send(json.dumps({"event": "init", **params}, ensure_ascii=False))
-        first = decode(sock.recv(timeout=timeout))
-        yield first
-        if first["event"] != "ready":
-            raise TTSError("WebSocket 未返回 ready")
-        for fragment in text.splitlines(keepends=True):
-            if fragment:
-                sock.send(json.dumps({"event": "text", "content": fragment}, ensure_ascii=False))
-        sock.send(json.dumps({"event": "close"}))
-        while True:
-            yield decode(sock.recv(timeout=timeout))
-
-
-def consume(events, write):
-    alignments = []
-    ready = False
-    size = 0
-    for event in events:
-        kind = event["event"]
-        if kind == "error":
-            raise server_error(event)
-        if kind == "ready":
-            if ready:
-                raise TTSError("重复的 ready")
-            ready = True
-        elif not ready:
-            raise TTSError("缺少 ready")
-        elif kind == "audio":
-            try:
-                data = base64.b64decode(event.get("audio"), validate=True)
-            except (TypeError, ValueError, binascii.Error):
-                raise TTSError("音频编码损坏") from None
-            if data:
-                write(data)
-                size += len(data)
-        elif kind == "alignment":
-            alignments.append(event)
-        elif kind == "final":
-            if event.get("reason") == FLUSHED:
+                sock = socket.create_connection((addr[0], addr[1]), self.timeout)
+            except OSError:
                 continue
-            if event.get("is_final") is not True or event.get("reason") != CLOSED:
-                raise TTSError("合成未正常结束")
-            if not size:
-                raise TTSError("服务端未返回音频")
-            return alignments
-    raise TTSError("响应中断，缺少 final/CLOSED")
+            with sock:
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+            return
+        raise SeedError("产物服务器连接失败")
 
 
-def request(voice, body, route, ws, timeout, write):
-    request_id = str(uuid.uuid4())
-    headers = {**route.headers(), "X-Request-Id": request_id}
-    events = (ws_events if ws else http_events)(voice, body, headers, timeout, route)
+def download(url, dest):
+    if not isinstance(url, str):
+        raise SeedError("产物地址缺失")
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.port not in (443, None)
+        or re.search(r"[\s\\#\x00-\x1f]", url)
+    ):
+        raise SeedError("产物需要公网 HTTPS 地址")
+    conn = PublicHTTPS(parsed.hostname, timeout=180)
+    limit = (8 if dest.suffix in (".jsonl", ".srt") else 1536) * MB
+    tmp = None
     try:
+        conn.request("GET", parsed.path + ("?" + parsed.query if parsed.query else ""))
+        res = conn.getresponse()
+        if res.status != 200 or "text/html" in res.getheader("Content-Type", "").lower():
+            raise SeedError("下载失败或返回错误页面")
+        size = 0
+        with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
+            tmp = Path(out.name)
+            while True:
+                chunk = res.read(MB)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > limit:
+                    raise SeedError("产物超过本地下载限制")
+                out.write(chunk)
+        if not size or size != int(res.getheader("Content-Length", str(size))):
+            raise SeedError("产物为空或下载不完整")
+        os.link(tmp, dest)
+    finally:
+        conn.close()
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def artifacts(reply, body, video):
+    content = reply["content"]
+    tracks = content.get("audios") or []
+    if not tracks or not isinstance(tracks, list):
+        raise SeedError("响应中缺少音轨，请先检查方舟用量")
+    ext = body["output_format"]
+    if ext == "ogg_opus":
+        ext = "ogg"
+    for n, item in enumerate(tracks, 1):
+        kind = item.get("type")
+        if kind not in ("speaker", "sfx", "bgm", "composite"):
+            kind = "audio"
+        yield f"{n:02d}-{kind}.{ext}", item.get("url")
+    for name in body.get("include", []):
+        if name == "video_url":
+            url = content.get(name)
+            suffix = Path(urlsplit(url or "").path).suffix.lower()
+            if suffix not in (".mov", ".mp4"):
+                suffix = ".mov" if urlsplit(video).path.lower().endswith(".mov") else ".mp4"
+            yield "video" + suffix, url
+        else:
+            key, fmt = name.split(".")
+            yield (
+                name,
+                next(
+                    (
+                        item.get("url")
+                        for item in content.get(key) or []
+                        if item.get("format") == fmt
+                    ),
+                    None,
+                ),
+            )
+
+
+def save(reply, body, video, folder):
+    saved, failed = [], []
+    for filename, url in artifacts(reply, body, video):
         try:
-            result = consume(events, write)
-        finally:
-            events.close()
-    except Exception as exc:
-        detail = str(exc) if isinstance(exc, TTSError) else type(exc).__name__
-        raise TTSError(
-            f"{detail.replace(route.secret, '***')} (client_request_id={request_id})"
-        ) from None
-    return result
+            download(url, folder / filename)
+            saved.append(filename)
+        except (OSError, ValueError, http.HTTPException, SeedError):
+            failed.append(filename)
+    report = dict(model=body["model"], directory=str(folder.resolve()), files=saved, missing=failed)
+    if body.get("dubbing_config", {}).get("custom_subtitle"):
+        report["subtitle"] = "沿用输入 SRT"
+    with (folder / "result.json").open("x", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+    return report

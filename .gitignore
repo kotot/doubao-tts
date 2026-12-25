@@ -23,3 +23,10 @@ outputs/
 *.vtt
 *.words.json
 .tts-*/
+
+*.mp4
+*.mov
+*.jsonl
+seed-audio-*/
+uploads.txt
+result.json
