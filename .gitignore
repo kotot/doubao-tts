@@ -1,0 +1,25 @@
+# Local credentials and settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python and editor caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# Generated speech and captions
+outputs/
+*.wav
+*.mp3
+*.pcm
+*.ogg
+*.srt
+*.vtt
+*.words.json
+.tts-*/
